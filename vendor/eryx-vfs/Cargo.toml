@@ -23,4 +23,4 @@ tokio = { version = "1", features = ["full", "sync"] }
 tracing = "0.1"
 wasmtime = { version = "51", features = ["component-model", "async"] }
 wasmtime-wasi = "51"
-wasmtime-wasi-io = "50"
+wasmtime-wasi-io = "51"
