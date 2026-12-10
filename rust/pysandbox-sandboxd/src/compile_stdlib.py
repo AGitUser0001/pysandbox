@@ -24,5 +24,8 @@ def write_atomic(path, data, mode=0o666):
 def compile_files(paths):
   sys.dont_write_bytecode = True
   importlib._bootstrap_external._write_atomic = write_atomic  # pyright: ignore[reportAttributeAccessIssue]
+  # Installers do not preserve source mtimes, so timestamp-based bytecode would
+  # be stale after installation. The packaged sources never change.
+  mode = py_compile.PycInvalidationMode.UNCHECKED_HASH
   for path in paths:
-    py_compile.compile(path, doraise=True)
+    py_compile.compile(path, doraise=True, invalidation_mode=mode)

@@ -1,26 +1,36 @@
 [package]
 name = "eryx-vfs"
-version = "0.5.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.99"
-license = "MIT"
-description = "Vendored WASI filesystem bindings used by pysandbox"
+license = "MIT OR Apache-2.0"
+description = "Vendored virtual filesystem implementation used by pysandbox"
 publish = false
 
-[build-dependencies]
-wasmparser = "0.264"
-
 [dependencies]
+ambient-authority = "0.0.2"
 anyhow = "1"
 async-trait = "0.1"
 bitflags = "2"
 bytes = "1"
-cap-fs-ext = "4"
-cap-std = "4"
-fs-set-times = "0.20"
+cap-primitives = "4"
+futures = ">=0.3, <0.3.34"
+rand = "0.10"
+serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
-tokio = { version = "1", features = ["full", "sync"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
-wasmtime = { version = "51", features = ["component-model", "async"] }
-wasmtime-wasi = "51"
+wasmtime = { version = "51", features = ["component-model", "component-model-async", "async"] }
+wasmtime-wasi = { version = "51", features = ["p3"] }
 wasmtime-wasi-io = "51"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[features]
+serde = ["dep:serde"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+tempfile = "3"

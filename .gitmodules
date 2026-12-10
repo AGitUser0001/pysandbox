@@ -4,4 +4,4 @@
 [submodule "vendor/cpython"]
 	path = vendor/cpython
 	url = https://github.com/dicej/cpython.git
-	branch = v3.14.0-wasi-sdk-30
+	branch = v3.15.2-wasi-sdk-34

@@ -1,7 +1,0 @@
-// Virtual filesystem - imports WASI filesystem interfaces for custom implementation
-package eryx:vfs;
-
-world virtual-filesystem {
-  import wasi:filesystem/types@WASI_LIB_TARGET;
-  import wasi:filesystem/preopens@WASI_LIB_TARGET;
-}

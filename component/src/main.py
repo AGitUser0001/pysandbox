@@ -11,7 +11,7 @@ import types
 import wit_world
 from _pysandbox_asyncio import close_timers, install_timers
 from componentize_py_types import Err
-from wit_world.imports import host
+from wit_world.imports.pysandbox.python import host
 
 sys.dont_write_bytecode = True
 
@@ -37,7 +37,7 @@ def configure_sys_path() -> None:
     if path not in {"/world", "/bundled"}
     and not (path.startswith("/") and path[1:].isdigit())
   ]
-  site_packages = "/python/lib/python3.14/site-packages"
+  site_packages = "/python/site-packages"
   if site_packages in sys.path:
     sys.path.remove(site_packages)
   sys.path.insert(0, site_packages)
@@ -164,7 +164,8 @@ async def call(method: str, *args: object, **kwargs: object) -> object:
   return cbor2.loads(result)
 
 
-class WitWorld(wit_world.WitWorld):
+@wit_world.guest
+class WitWorld(wit_world.WorldExports):
   def __init__(self) -> None:
     self.main_module = types.ModuleType("__main__")
     self.namespace: dict[str, object] = self.main_module.__dict__
@@ -176,7 +177,7 @@ class WitWorld(wit_world.WitWorld):
     )
     sys.modules["__main__"] = self.main_module
 
-  def initialize(self) -> None:
+  async def initialize(self) -> None:
     try:
       install_timers()
       configure_sys_path()

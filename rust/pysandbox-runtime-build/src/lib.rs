@@ -18,7 +18,7 @@ pub fn generate(project_root: &Path, output_root: &Path) {
     copy_python_stdlib(&project_root.join("vendor/cpython/Lib"), &runtime_output);
     copy_tree(
         &project_root.join("vendor/cbor2/cbor2"),
-        &runtime_output.join("lib/python3.14/site-packages/cbor2"),
+        &runtime_output.join("site-packages/cbor2"),
     );
     fs::copy(
         project_root.join("vendor/cpython/LICENSE"),
@@ -33,7 +33,8 @@ pub fn generate(project_root: &Path, output_root: &Path) {
         .current_dir(&component_root)
         .arg("-d")
         .arg(project_root.join("rust/pysandbox-sandboxd/wit"))
-        .args(["-w", "python", "componentize", "main", "-p", "src", "-o"])
+        .args(["-w", "python", "--bindings-module", "wit_world"])
+        .args(["componentize", "main", "-p", "src", "-o"])
         .arg(&component_output)
         .status()
         .unwrap_or_else(|error| {

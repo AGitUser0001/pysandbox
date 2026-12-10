@@ -401,7 +401,7 @@ impl VfsStorage for RemoteVfs {
         self.write_request(path, data, Some(offset)).await
     }
 
-    async fn append(&self, path: &str, data: &[u8]) -> VfsResult<()> {
+    async fn append(&self, path: &str, data: &[u8]) -> VfsResult<u64> {
         let path = normalize_path(path);
         let stat = self.cached_stat(&path).await;
         match self
@@ -416,7 +416,7 @@ impl VfsStorage for RemoteVfs {
             )
             .await?
         {
-            VfsValue::Unit => Ok(()),
+            VfsValue::Unit => Ok(self.stat(&path).await?.size),
             _ => Err(VfsError::Io(
                 "VFS append returned the wrong value type".into(),
             )),

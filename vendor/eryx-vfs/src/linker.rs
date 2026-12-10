@@ -13,10 +13,6 @@ use crate::hybrid_bindings::{
 use crate::storage::VfsStorage;
 use crate::wasi_impl::VfsState;
 
-pub fn hybrid_filesystem_wasi_version() -> &'static str {
-    env!("ERYX_VFS_FILESYSTEM_WASI_VERSION")
-}
-
 /// Marker trait for types that provide VFS access.
 ///
 /// This trait is used to get access to the VFS context from the store state.
@@ -33,6 +29,10 @@ pub trait VfsView: Send {
 ///
 /// This adds the `wasi:filesystem/types` and `wasi:filesystem/preopens` interfaces
 /// using our VFS implementation, overriding any previously added filesystem bindings.
+///
+/// The override only works while our `wit/deps` packages carry the same
+/// `wasi:filesystem` version that `wasmtime-wasi` ships — see the note in
+/// `wit/world.wit`.
 ///
 /// # Usage
 ///
@@ -87,8 +87,8 @@ where
 /// Marker trait for types that provide hybrid VFS access.
 ///
 /// This trait is used to get access to the hybrid VFS context from the store state.
-/// Similar to `VfsView`, but for hybrid VFS that routes to either VFS storage or
-/// real filesystem based on path.
+/// Similar to `VfsView`, but for hybrid VFS that serves each preopen from either
+/// VFS storage or the real filesystem.
 pub trait HybridVfsView: Send {
     /// The storage backend type for VFS paths.
     type Storage: VfsStorage + Clone + 'static;
@@ -100,9 +100,13 @@ pub trait HybridVfsView: Send {
 /// Add hybrid VFS filesystem interfaces to a linker.
 ///
 /// This adds the `wasi:filesystem/types` and `wasi:filesystem/preopens` interfaces
-/// using the hybrid VFS implementation, which routes filesystem operations to either
-/// VFS storage (for sandboxed paths like `/data/*`) or real filesystem (for system
-/// paths like `/python-stdlib/*`).
+/// using the hybrid VFS implementation, which serves each preopen from either
+/// VFS storage (for sandboxed preopens like `/data`) or the real filesystem (for
+/// system preopens like `/python-stdlib`).
+///
+/// As with [`add_vfs_to_linker`], this only overrides `wasmtime-wasi`'s
+/// filesystem while our `wit/deps` packages carry the same `wasi:filesystem`
+/// version that `wasmtime-wasi` ships — see the note in `wit/world.wit`.
 ///
 /// # Usage
 ///
@@ -162,4 +166,147 @@ where
     })?;
 
     Ok(())
+}
+
+/// Add the hybrid VFS for WASI 0.3 guests to a linker.
+///
+/// The WASI 0.3 counterpart of [`add_hybrid_vfs_to_linker`]: it shadows
+/// `wasi:filesystem/types@0.3.0` and `wasi:filesystem/preopens@0.3.0` with
+/// the same [`HybridVfsState`]-backed implementation, so p3 guests see the
+/// same mounts, permissions and storage quota as p2 guests. Add
+/// `wasmtime_wasi::p3::add_to_linker` first, then call this on a linker with
+/// `allow_shadowing(true)`. The engine needs component-model async.
+///
+/// As with the p2 function, this only shadows wasmtime-wasi's filesystem
+/// while `wit-p3/deps` carries the `wasi:filesystem` version wasmtime-wasi
+/// ships; see `wit-p3/world.wit`.
+pub fn add_hybrid_vfs_to_linker_p3<T>(linker: &mut Linker<T>) -> anyhow::Result<()>
+where
+    T: HybridVfsView + 'static,
+{
+    crate::hybrid_p3::types::add_to_linker::<T, HybridFilesystem<T::Storage>>(linker, |state| {
+        state.hybrid_vfs()
+    })?;
+    crate::hybrid_p3::preopens::add_to_linker::<T, HybridFilesystem<T::Storage>>(
+        linker,
+        |state| state.hybrid_vfs(),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use wasmtime::Engine;
+    use wasmtime::component::{Linker, ResourceTable};
+    use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+
+    use super::{
+        HybridVfsView, VfsView, add_hybrid_vfs_to_linker, add_hybrid_vfs_to_linker_p3,
+        add_vfs_to_linker,
+    };
+    use crate::hybrid::{HybridVfsCtx, HybridVfsState};
+    use crate::storage::ArcStorage;
+    use crate::wasi_impl::{VfsCtx, VfsState};
+
+    /// Store state for the linker checks below. Only its `impl`s matter — the
+    /// test never instantiates a component, it just registers host functions.
+    struct TestState {
+        wasi: WasiCtx,
+        table: ResourceTable,
+        vfs: VfsCtx<ArcStorage>,
+        hybrid: HybridVfsCtx<ArcStorage>,
+    }
+
+    impl WasiView for TestState {
+        fn ctx(&mut self) -> WasiCtxView<'_> {
+            WasiCtxView {
+                ctx: &mut self.wasi,
+                table: &mut self.table,
+            }
+        }
+    }
+
+    impl VfsView for TestState {
+        type Storage = ArcStorage;
+
+        fn vfs(&mut self) -> VfsState<'_, Self::Storage> {
+            VfsState {
+                ctx: &mut self.vfs,
+                table: &mut self.table,
+            }
+        }
+    }
+
+    impl HybridVfsView for TestState {
+        type Storage = ArcStorage;
+
+        fn hybrid_vfs(&mut self) -> HybridVfsState<'_, Self::Storage> {
+            HybridVfsState::new(&mut self.hybrid, &mut self.table)
+        }
+    }
+
+    fn wasi_linker() -> Linker<TestState> {
+        let engine = Engine::default();
+        let mut linker = Linker::<TestState>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
+        linker
+    }
+
+    fn wasi_p3_linker() -> Linker<TestState> {
+        let engine = Engine::default();
+        let mut linker = Linker::<TestState>::new(&engine);
+        wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
+        linker
+    }
+
+    /// The VFS bindings must land on exactly the same linker names that
+    /// `wasmtime-wasi` registers, because callers rely on `allow_shadowing` to
+    /// *replace* the host filesystem rather than sit alongside it.
+    ///
+    /// The names include the WIT package version, so if `crates/eryx-vfs/wit`
+    /// falls behind the `wasi:filesystem` version that the current
+    /// `wasmtime-wasi` ships, both implementations end up registered and
+    /// wasmtime's semver-compatible lookup silently picks the higher version —
+    /// i.e. the host filesystem — leaving every VFS mount unreachable.
+    ///
+    /// A `Linker` with the default `allow_shadowing(false)` turns that drift
+    /// into a "defined twice" error, so *failing* to add is what we want here.
+    ///
+    /// The colliding name is the *nested* entry rather than the interface:
+    /// wasmtime reuses an already-registered instance and reports the first
+    /// duplicate inside it, so `wasi:filesystem/types` surfaces as its
+    /// `descriptor` resource. That still pins the version, because the nested
+    /// map belongs to the exactly-named instance — a drifted version registers
+    /// a separate instance and nothing collides at all.
+    #[test]
+    fn linker_shadows_wasmtime_wasi_filesystem() {
+        // Entry inside `wasi:filesystem/types` that both implementations define.
+        const COLLIDING_ENTRY: &str = "descriptor";
+
+        for (label, result) in [
+            ("add_vfs_to_linker", add_vfs_to_linker(&mut wasi_linker())),
+            (
+                "add_hybrid_vfs_to_linker",
+                add_hybrid_vfs_to_linker(&mut wasi_linker()),
+            ),
+            (
+                "add_hybrid_vfs_to_linker_p3",
+                add_hybrid_vfs_to_linker_p3(&mut wasi_p3_linker()),
+            ),
+        ] {
+            let err = result.err().unwrap_or_else(|| {
+                panic!(
+                    "{label} did not collide with wasmtime-wasi's filesystem: the \
+                     wasi:filesystem version in crates/eryx-vfs/wit must be bumped to \
+                     match the one wasmtime-wasi ships"
+                )
+            });
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("defined twice") && err.contains(COLLIDING_ENTRY),
+                "{label} failed for an unexpected reason: {err}"
+            );
+        }
+    }
 }

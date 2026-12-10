@@ -21,6 +21,16 @@ class RuntimeBuildHook(BuildHookInterface):
       self.copy_prebuilt(root / prebuilt, destination)
     else:
       self.generate(root, destination)
+    if version != "editable":
+      self.include_bytecode(root, destination, build_data)
+
+  def include_bytecode(self, root: Path, destination: Path, build_data):
+    # Hatchling always skips `__pycache__` directories, so each file is listed.
+    bytecode = sorted(destination.rglob("*.pyc"))
+    if not bytecode:
+      raise RuntimeError(f"runtime contains no compiled bytecode: {destination}")
+    for path in bytecode:
+      build_data["force_include"][str(path)] = path.relative_to(root).as_posix()
 
   def copy_prebuilt(self, source: Path, destination: Path):
     if not (source / "pysandbox.wasm").is_file() or not (source / "runtime").is_dir():

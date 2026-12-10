@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use eryx_vfs::{
     DirPerms, FilePerms, HybridVfsCtx, HybridVfsState, HybridVfsView, RealDir,
-    add_hybrid_vfs_to_linker, hybrid_filesystem_wasi_version,
+    add_hybrid_vfs_to_linker_p3,
 };
 use pysandbox_protocol::{Frame, FrameKind, FuelOperation, RpcCall, encode_payload};
 use tokio::io::AsyncWrite;
@@ -59,6 +59,7 @@ pub struct OutputEvent {
 #[derive(Clone, Debug)]
 pub struct Output {
     state: Arc<Mutex<OutputState>>,
+    exceeded: Arc<Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -80,11 +81,26 @@ impl Default for Output {
                 limit_exceeded: false,
                 sender: None,
             })),
+            exceeded: Arc::default(),
         }
     }
 }
 
 impl Output {
+    /// Resolves once the current execution has exceeded its output limit.
+    ///
+    /// A WASI 0.3 guest sees a failed write as an ordinary I/O error, so the
+    /// host has to stop the execution itself.
+    async fn wait_for_limit(&self) {
+        loop {
+            let exceeded = self.exceeded.notified();
+            if self.limit_error().is_some() {
+                return;
+            }
+            exceeded.await;
+        }
+    }
+
     pub fn events(&self) -> Vec<OutputEvent> {
         self.state
             .lock()
@@ -123,6 +139,7 @@ impl Output {
         let remaining = state.max_bytes.saturating_sub(state.size);
         if remaining == 0 {
             state.limit_exceeded = true;
+            self.exceeded.notify_one();
             bail!("guest output exceeded {} bytes", state.max_bytes);
         }
         Ok(remaining)
@@ -133,6 +150,7 @@ impl Output {
         let remaining = state.max_bytes.saturating_sub(state.size);
         if data.len() > remaining {
             state.limit_exceeded = true;
+            self.exceeded.notify_one();
             bail!("guest output exceeded {} bytes", state.max_bytes);
         }
 
@@ -186,11 +204,18 @@ impl AsyncWrite for CapturedOutputStream {
         _context: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let stream = self.get_mut();
-        match stream.output.write(stream.source, data) {
-            Ok(()) => Poll::Ready(Ok(data.len())),
-            Err(error) => Poll::Ready(Err(io::Error::other(error))),
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        let stream = self.get_mut();
+        // Accept what fits, as the p2 stream's `check_write` does, so output
+        // is kept up to the limit.
+        let written = stream.output.writable_bytes().and_then(|remaining| {
+            let length = data.len().min(remaining);
+            stream.output.write(stream.source, &data[..length])?;
+            Ok(length)
+        });
+        Poll::Ready(written.map_err(io::Error::other))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -998,13 +1023,13 @@ impl ComponentRuntime {
         let component = Component::from_file(&engine, component_path)?;
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
         if hybrid_filesystem {
             validate_hybrid_filesystem_imports(&component, &engine)?;
             linker.allow_shadowing(true);
-            add_hybrid_vfs_to_linker(&mut linker)?;
+            add_hybrid_vfs_to_linker_p3(&mut linker)?;
             linker.allow_shadowing(false);
         }
-        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
         pysandbox::python::host::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
 
         Ok(Self {
@@ -1018,20 +1043,25 @@ impl ComponentRuntime {
     }
 }
 
+/// The `wasi:filesystem` version the hybrid VFS shadows, from its `wit-p3`.
+const HYBRID_FILESYSTEM_VERSION: &str = "0.3.0";
+
+/// Rejects a component that would reach any filesystem other than the hybrid
+/// VFS, which only shadows its own version.
 fn validate_hybrid_filesystem_imports(component: &Component, engine: &Engine) -> Result<()> {
-    let version = hybrid_filesystem_wasi_version();
     let imports: HashSet<_> = component
         .component_type()
         .imports(engine)
         .map(|(name, _)| name.to_owned())
         .collect();
     for interface in ["types", "preopens"] {
-        let expected = format!("wasi:filesystem/{interface}@{version}");
-        if !imports.contains(&expected) {
-            let actual: Vec<_> = imports
-                .iter()
-                .filter(|name| name.starts_with(&format!("wasi:filesystem/{interface}@")))
-                .collect();
+        let prefix = format!("wasi:filesystem/{interface}@");
+        let expected = format!("{prefix}{HYBRID_FILESYSTEM_VERSION}");
+        let actual: Vec<_> = imports
+            .iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        if actual != [&expected] {
             bail!(
                 "component imports {actual:?}, but the hybrid VFS shadows {expected}; \
                  align the vendored WASI WIT bindings with componentize-py"
@@ -1197,10 +1227,17 @@ impl ComponentWorker {
             .store
             .run_concurrent(async move |store| cpu_share.run(guest.call_run(store)).await);
         let interruption = wait_for_interruption(self.control.state.clone());
+        let output_limit = self.output.clone();
         tokio::pin!(execution, interruption);
         let result = tokio::select! {
             result = &mut execution => result.map_err(anyhow::Error::from),
             () = &mut interruption => Err(anyhow!("execution interrupted")),
+            () = output_limit.wait_for_limit() => Err(anyhow!("output limit exceeded")),
+        };
+        // The guest may have returned before the limit was observed.
+        let result = match self.output.limit_error() {
+            Some(error) => Err(anyhow!(error)),
+            None => result,
         };
 
         self.cpu_share.finish();
@@ -1331,17 +1368,15 @@ fn python_vfs(
     file_perms: FilePerms,
 ) -> Result<HybridVfsCtx<RemoteVfs>> {
     let mut vfs = HybridVfsCtx::new(runtime.vfs.for_worker(worker_id));
-    vfs.allow_blocking_current_thread(true);
     vfs.add_vfs_preopen("/", DirPerms::all(), FilePerms::all());
     let mut python = RealDir::open_ambient(python_root, dir_perms, file_perms)?;
-    python.allow_blocking = true;
     for package_path in package_paths {
         let path = Path::new(package_path);
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| anyhow!("package path is not UTF-8: {package_path}"))?;
-        let guest_path = format!("lib/python3.14/site-packages/{name}");
+        let guest_path = format!("site-packages/{name}");
         if path.is_dir() {
             python.overlay_directory(&guest_path, path)?;
         } else if path.is_file() {

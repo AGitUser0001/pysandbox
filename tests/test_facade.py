@@ -882,9 +882,9 @@ return add(add(a, b), add(c, d))
     try:
       for program, exit_code, stderr in (
         ("raise SystemExit", 0, b""),
-        ("raise SystemExit(7)", 1, b""),
+        ("raise SystemExit(7)", 7, b""),
         ("raise SystemExit('guest exit')", 1, b"guest exit\n"),
-        ("import os\nos._exit(9)", 1, b""),
+        ("import os\nos._exit(9)", 9, b""),
       ):
         result = await runtime.execute(program)
 
@@ -927,7 +927,7 @@ return add(add(a, b), add(c, d))
 
         result = await worker.task
         assert result.reason == reason, result.error
-        assert result.exit_code == (1 if reason is TerminationReason.EXITED else None)
+        assert result.exit_code == (4 if reason is TerminationReason.EXITED else None)
     finally:
       await runtime.close()
 

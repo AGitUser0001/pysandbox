@@ -5,7 +5,7 @@ import math
 import time
 
 import componentize_py_async_support as async_support
-from wit_world.imports import host
+from wit_world.imports.pysandbox.python import host
 
 timer_ids = itertools.count()
 timers = {}

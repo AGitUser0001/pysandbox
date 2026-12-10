@@ -93,7 +93,13 @@ class MemoryVfs(VirtualFileSystem):
     if path != "/":
       raise NotADirectoryError(path)
     return [
-      VfsDirectoryEntry(name.removeprefix("/"), "file", len(data))
+      VfsDirectoryEntry(
+        name.removeprefix("/"),
+        "file",
+        len(data),
+        read=name not in self.unreadable,
+        write=name in self.writable,
+      )
       for name, data in self.files.items()
       if "/" not in name.removeprefix("/")
     ]

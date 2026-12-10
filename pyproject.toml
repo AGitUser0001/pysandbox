@@ -1,6 +1,6 @@
 [project]
 name = "pysandbox-wasi"
-version = "1.6.8"
+version = "1.7.0"
 description = "A Wasmtime-backed Python sandbox with RPC support."
 readme = "README.md"
 license = "Apache-2.0"
@@ -34,7 +34,7 @@ dependencies = [
     "installer>=0.7",
     "packaging>=24",
     "platformdirs>=4",
-    "pysandbox-wasi-core==1.6.8",
+    "pysandbox-wasi-core==1.7.0",
     "resolvelib>=1.1",
 ]
 
@@ -45,7 +45,7 @@ Issues = "https://github.com/AGitUser0001/pysandbox/issues"
 
 [build-system]
 requires = [
-    "componentize-py",
+    "componentize-py>=0.26,<0.27",
     "hatchling",
 ]
 build-backend = "hatchling.build"
@@ -55,7 +55,7 @@ pysandbox-wasi-core = { path = "rust/pysandbox-native" }
 
 [dependency-groups]
 dev = [
-  "componentize-py",
+  "componentize-py>=0.26,<0.27",
   "hatchling",
   "pytest",
   "pytest-asyncio",

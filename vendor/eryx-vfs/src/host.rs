@@ -9,8 +9,30 @@ use crate::bindings::{DirPerms, FilePerms, VfsFsError, VfsFsResult, preopens, ty
 use crate::storage::VfsStorage;
 use crate::streams::{VfsInputStream, VfsOutputStream};
 use crate::wasi_impl::{
-    VfsDescriptor, VfsReaddirIterator, VfsState, metadata_to_stat, vfs_error_to_error_code,
+    VfsDescriptor, VfsReaddirIterator, VfsState, datetime_to_systemtime, metadata_to_stat,
+    vfs_error_to_error_code, vfs_identity, vfs_metadata_hash,
 };
+
+/// Convert a WASI timestamp update to the time to set, if any.
+fn new_timestamp(ts: types::NewTimestamp) -> crate::VfsResult<Option<std::time::SystemTime>> {
+    match ts {
+        types::NewTimestamp::NoChange => Ok(None),
+        types::NewTimestamp::Now => Ok(Some(std::time::SystemTime::now())),
+        types::NewTimestamp::Timestamp(dt) => datetime_to_systemtime(dt).map(Some),
+    }
+}
+
+/// The file permissions an `open-at` call asks for.
+fn requested_file_perms(flags: types::DescriptorFlags) -> FilePerms {
+    let mut perms = FilePerms::empty();
+    if flags.contains(types::DescriptorFlags::READ) {
+        perms |= FilePerms::READ;
+    }
+    if flags.contains(types::DescriptorFlags::WRITE) {
+        perms |= FilePerms::WRITE;
+    }
+    perms
+}
 
 // ============================================================================
 // preopens::Host Implementation
@@ -96,6 +118,17 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
     ) -> VfsFsResult<types::DescriptorFlags> {
         let descriptor = self.table.get(&fd)?;
         let mut flags = types::DescriptorFlags::empty();
+        // A directory's flags are its own permissions, as in wasmtime:
+        // libc's `access(W_OK)` checks MUTATE_DIRECTORY on the preopen
+        if descriptor.is_dir {
+            if descriptor.dir_perms.contains(DirPerms::READ) {
+                flags |= types::DescriptorFlags::READ;
+            }
+            if descriptor.dir_perms.contains(DirPerms::MUTATE) {
+                flags |= types::DescriptorFlags::MUTATE_DIRECTORY;
+            }
+            return Ok(flags);
+        }
         if descriptor.file_perms.contains(FilePerms::READ) {
             flags |= types::DescriptorFlags::READ;
         }
@@ -136,11 +169,23 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
 
     async fn set_times(
         &mut self,
-        _fd: Resource<VfsDescriptor>,
-        _atim: types::NewTimestamp,
-        _mtim: types::NewTimestamp,
+        fd: Resource<VfsDescriptor>,
+        atim: types::NewTimestamp,
+        mtim: types::NewTimestamp,
     ) -> VfsFsResult<()> {
-        // Times are not fully supported in our simple VFS
+        let atime = new_timestamp(atim)?;
+        let mtime = new_timestamp(mtim)?;
+        let descriptor = self.table.get(&fd)?;
+        let allowed = if descriptor.is_dir {
+            descriptor.dir_perms.contains(DirPerms::MUTATE)
+        } else {
+            descriptor.mount_file_perms.contains(FilePerms::WRITE)
+        };
+        if !allowed {
+            return Err(crate::VfsError::PermissionDenied("write".to_string()).into());
+        }
+        let path = descriptor.path.clone();
+        self.ctx.storage.set_times(&path, atime, mtime).await?;
         Ok(())
     }
 
@@ -158,6 +203,9 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             return Err(crate::VfsError::PermissionDenied("read".to_string()).into());
         }
         let path = descriptor.path.clone();
+        // Cap the guest-chosen length, as the other read paths do, so a
+        // storage backend never sizes a buffer from it.
+        let len = len.min(crate::streams::MAX_READ_CHUNK as u64);
         let data = self.ctx.storage.read_at(&path, offset, len).await?;
         let eof = data.len() < len as usize;
         Ok((data, eof))
@@ -217,7 +265,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
             return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
         }
-        let full_path = descriptor.resolve_path(&path);
+        let full_path = descriptor.resolve_path(&path)?;
         self.ctx.storage.mkdir(&full_path).await?;
         Ok(())
     }
@@ -238,20 +286,30 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         if !descriptor.is_dir {
             return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
         }
-        let full_path = descriptor.resolve_path(&path);
+        let full_path = descriptor.resolve_path(&path)?;
         let meta = self.ctx.storage.stat(&full_path).await?;
         Ok(metadata_to_stat(&meta))
     }
 
     async fn set_times_at(
         &mut self,
-        _fd: Resource<VfsDescriptor>,
+        fd: Resource<VfsDescriptor>,
         _path_flags: types::PathFlags,
-        _path: String,
-        _atim: types::NewTimestamp,
-        _mtim: types::NewTimestamp,
+        path: String,
+        atim: types::NewTimestamp,
+        mtim: types::NewTimestamp,
     ) -> VfsFsResult<()> {
-        // Times are not fully supported
+        let atime = new_timestamp(atim)?;
+        let mtime = new_timestamp(mtim)?;
+        let descriptor = self.table.get(&fd)?;
+        if !descriptor.is_dir {
+            return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
+        }
+        if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
+            return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
+        }
+        let full_path = descriptor.resolve_path(&path)?;
+        self.ctx.storage.set_times(&full_path, atime, mtime).await?;
         Ok(())
     }
 
@@ -280,37 +338,27 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
         }
 
-        let full_path = descriptor.resolve_path(&path);
+        let full_path = descriptor.resolve_path(&path)?;
 
         // Check if we're opening a directory
         let is_directory = oflags.contains(types::OpenFlags::DIRECTORY);
 
-        // Determine permissions based on flags
-        let file_perms = {
-            let mut perms = FilePerms::empty();
-            if flags.contains(types::DescriptorFlags::READ) {
-                perms |= FilePerms::READ;
-            }
-            if flags.contains(types::DescriptorFlags::WRITE) {
-                perms |= FilePerms::WRITE;
-            }
-            perms
-        };
-
-        // Check if the path exists
-        let exists = self.ctx.storage.exists(&full_path).await?;
+        // The requested file access must be within what the preopen grants.
+        let file_perms = requested_file_perms(flags);
+        if !is_directory && !descriptor.file_perms.contains(file_perms) {
+            return Err(crate::VfsError::AccessDenied(full_path).into());
+        }
 
         if is_directory {
             // Opening a directory
-            if !exists {
+            if !self.ctx.storage.exists(&full_path).await? {
                 return Err(crate::VfsError::NotFound(full_path).into());
             }
             let meta = self.ctx.storage.stat(&full_path).await?;
             if !meta.is_dir {
                 return Err(crate::VfsError::NotDirectory(full_path).into());
             }
-            let new_descriptor =
-                VfsDescriptor::dir(full_path, descriptor.dir_perms, descriptor.file_perms);
+            let new_descriptor = descriptor.child_dir(full_path);
             let resource = self.table.push(new_descriptor)?;
             Ok(resource)
         } else {
@@ -319,52 +367,89 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             let exclusive = oflags.contains(types::OpenFlags::EXCLUSIVE);
             let truncate = oflags.contains(types::OpenFlags::TRUNCATE);
 
-            if exclusive && exists {
-                return Err(crate::VfsError::AlreadyExists(full_path).into());
-            }
-
-            if !exists {
-                if !create {
-                    return Err(crate::VfsError::NotFound(full_path).into());
+            // Creating checks and creates in one storage step, so concurrent
+            // `CREATE|EXCLUSIVE` opens (lockfiles) can't both succeed.
+            let unlinked = self.ctx.open_files.is_unlinked(0, &full_path);
+            let created = if create && descriptor.dir_perms.contains(DirPerms::MUTATE) {
+                if unlinked {
+                    // A new file takes the unlinked name, replacing the old
+                    // contents that open descriptors still use.
+                    self.ctx.open_files.set_linked(0, &full_path, true);
+                    self.ctx.storage.write(&full_path, &[]).await?;
+                    true
+                } else {
+                    self.ctx.storage.create_file(&full_path, exclusive).await?
                 }
-                // Check mutate permission for creating files
-                if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
+            } else {
+                let exists = !unlinked && self.ctx.storage.exists(&full_path).await?;
+                if exclusive && exists {
+                    return Err(crate::VfsError::AlreadyExists(full_path).into());
+                }
+                if !exists {
+                    if !create {
+                        return Err(crate::VfsError::NotFound(full_path).into());
+                    }
+                    // Creating files needs mutate permission.
                     return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
                 }
-                // Create the file
-                self.ctx.storage.write(&full_path, &[]).await?;
-            } else {
-                // Check it's not a directory
+                false
+            };
+
+            if !created {
                 let meta = self.ctx.storage.stat(&full_path).await?;
                 if meta.is_dir {
+                    // As on POSIX, a directory opens without O_DIRECTORY
+                    // unless the open would change it.
+                    if !create && !truncate && !file_perms.contains(FilePerms::WRITE) {
+                        let resource = self.table.push(descriptor.child_dir(full_path))?;
+                        return Ok(resource);
+                    }
                     return Err(crate::VfsError::NotFile(full_path).into());
                 }
                 if truncate {
                     if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
                         return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
                     }
+                    if !descriptor.file_perms.contains(FilePerms::WRITE) {
+                        return Err(crate::VfsError::AccessDenied(full_path).into());
+                    }
                     self.ctx.storage.write(&full_path, &[]).await?;
                 }
             }
 
-            let new_descriptor = VfsDescriptor::file(full_path, file_perms);
+            let mut new_descriptor = VfsDescriptor::file(full_path.clone(), file_perms);
+            new_descriptor.mount_file_perms = descriptor.mount_file_perms;
             let resource = self.table.push(new_descriptor)?;
+            self.ctx.open_files.open(0, &full_path);
             Ok(resource)
         }
     }
 
-    fn drop(&mut self, fd: Resource<VfsDescriptor>) -> wasmtime::Result<()> {
-        self.table.delete(fd)?;
+    async fn drop(&mut self, fd: Resource<VfsDescriptor>) -> wasmtime::Result<()> {
+        let desc = self.table.delete(fd)?;
+        if !desc.is_dir && self.ctx.open_files.close(0, &desc.path) {
+            // Nothing is left to report a failure to.
+            let _ = self.ctx.storage.delete(&desc.path).await;
+        }
         Ok(())
     }
 
     async fn readlink_at(
         &mut self,
-        _fd: Resource<VfsDescriptor>,
-        _path: String,
+        fd: Resource<VfsDescriptor>,
+        path: String,
     ) -> VfsFsResult<String> {
-        // Symlinks not supported in VFS
-        Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
+        // Storage has no symlinks, so this fails as reading a link at any
+        // other kind of entry does: `Invalid` (`EINVAL`) for a path that
+        // exists, which is how `realpath` learns a component isn't a link,
+        // and `NoEntry` for one that doesn't.
+        let descriptor = self.table.get(&fd)?;
+        if !descriptor.is_dir {
+            return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
+        }
+        let full_path = descriptor.resolve_path(&path)?;
+        self.ctx.storage.stat(&full_path).await?;
+        Err(crate::VfsError::InvalidPath(full_path).into())
     }
 
     async fn remove_directory_at(
@@ -379,8 +464,13 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
             return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
         }
-        let full_path = descriptor.resolve_path(&path);
-        self.ctx.storage.rmdir(&full_path).await?;
+        let full_path = descriptor.resolve_path(&path)?;
+        let unlinked = self.ctx.open_files.unlinked_under(0, &full_path);
+        let open_files = &mut self.ctx.open_files;
+        crate::wasi_impl::remove_dir(&self.ctx.storage, &full_path, unlinked, |path| {
+            open_files.set_linked(0, path, true);
+        })
+        .await?;
         Ok(())
     }
 
@@ -403,12 +493,24 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
             return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
         }
 
-        let old_full_path = old_descriptor.resolve_path(&old_path);
-        let new_full_path = new_descriptor.resolve_path(&new_path);
+        let old_full_path = old_descriptor.resolve_path(&old_path)?;
+        let new_full_path = new_descriptor.resolve_path(&new_path)?;
+        if self.ctx.open_files.is_unlinked(0, &old_full_path) {
+            return Err(crate::VfsError::NotFound(old_full_path).into());
+        }
+        if !self
+            .ctx
+            .open_files
+            .unlinked_under(0, &old_full_path)
+            .is_empty()
+        {
+            return Err(crate::VfsError::Busy(old_full_path).into());
+        }
         self.ctx
             .storage
             .rename(&old_full_path, &new_full_path)
             .await?;
+        self.ctx.open_files.set_linked(0, &new_full_path, true);
         Ok(())
     }
 
@@ -434,8 +536,20 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         if !descriptor.dir_perms.contains(DirPerms::MUTATE) {
             return Err(crate::VfsError::PermissionDenied("mutate".to_string()).into());
         }
-        let full_path = descriptor.resolve_path(&path);
-        self.ctx.storage.delete(&full_path).await?;
+        let full_path = descriptor.resolve_path(&path)?;
+        if self.ctx.open_files.is_unlinked(0, &full_path) {
+            return Err(crate::VfsError::NotFound(full_path).into());
+        }
+        if !self.ctx.open_files.is_open(0, &full_path) {
+            self.ctx.storage.delete(&full_path).await?;
+            return Ok(());
+        }
+        // Keep the contents for the open descriptors; the last to close
+        // deletes them.
+        if self.ctx.storage.stat(&full_path).await?.is_dir {
+            return Err(crate::VfsError::NotFile(full_path).into());
+        }
+        self.ctx.open_files.set_linked(0, &full_path, false);
         Ok(())
     }
 
@@ -505,7 +619,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
     ) -> wasmtime::Result<bool> {
         let desc_a = self.table.get(&a)?;
         let desc_b = self.table.get(&b)?;
-        Ok(desc_a.path == desc_b.path)
+        Ok(vfs_identity(&desc_a.path) == vfs_identity(&desc_b.path))
     }
 
     async fn metadata_hash(
@@ -513,15 +627,8 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         fd: Resource<VfsDescriptor>,
     ) -> VfsFsResult<types::MetadataHashValue> {
         let descriptor = self.table.get(&fd)?;
-        let meta = self.ctx.storage.stat(&descriptor.path).await?;
-        // Simple hash based on path and size
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            descriptor.path.hash(&mut hasher);
-            meta.size.hash(&mut hasher);
-            hasher.finish()
-        };
+        let meta = self.ctx.storage.identity(&descriptor.path).await?;
+        let hash = vfs_metadata_hash(&descriptor.path, &meta);
         Ok(types::MetadataHashValue {
             lower: hash,
             upper: 0,
@@ -535,15 +642,9 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
         path: String,
     ) -> VfsFsResult<types::MetadataHashValue> {
         let descriptor = self.table.get(&fd)?;
-        let full_path = descriptor.resolve_path(&path);
-        let meta = self.ctx.storage.stat(&full_path).await?;
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            full_path.hash(&mut hasher);
-            meta.size.hash(&mut hasher);
-            hasher.finish()
-        };
+        let full_path = descriptor.resolve_path(&path)?;
+        let meta = self.ctx.storage.identity(&full_path).await?;
+        let hash = vfs_metadata_hash(&full_path, &meta);
         Ok(types::MetadataHashValue {
             lower: hash,
             upper: 0,
@@ -567,5 +668,129 @@ impl<S: VfsStorage + Clone + 'static> types::HostDirectoryEntryStream for VfsSta
     fn drop(&mut self, stream: Resource<VfsReaddirIterator>) -> wasmtime::Result<()> {
         self.table.delete(stream)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::wasi_impl::VfsCtx;
+    use crate::{ArcStorage, InMemoryStorage, VfsError};
+    use std::sync::Arc;
+    use types::HostDescriptor;
+    use wasmtime::component::ResourceTable;
+
+    #[tokio::test]
+    async fn read_caps_its_length() {
+        let storage = Arc::new(InMemoryStorage::new());
+        storage.mkdir("/data").await.unwrap();
+        let size = crate::streams::MAX_READ_CHUNK + 10;
+        storage.write("/data/big", &vec![1u8; size]).await.unwrap();
+        let mut ctx = VfsCtx::new_empty(ArcStorage::new(storage));
+        ctx.preopen("/data", DirPerms::all(), FilePerms::all());
+        let mut table = ResourceTable::new();
+        let mut state = VfsState {
+            ctx: &mut ctx,
+            table: &mut table,
+        };
+        let dirs = preopens::Host::get_directories(&mut state).unwrap();
+        let file = state
+            .open_at(
+                Resource::new_borrow(dirs[0].0.rep()),
+                types::PathFlags::empty(),
+                "big".to_string(),
+                types::OpenFlags::empty(),
+                types::DescriptorFlags::READ,
+            )
+            .await
+            .unwrap();
+
+        let (data, eof) = state
+            .read(Resource::new_borrow(file.rep()), u64::MAX, 0)
+            .await
+            .unwrap();
+        assert_eq!((data.len(), eof), (crate::streams::MAX_READ_CHUNK, false));
+    }
+
+    #[tokio::test]
+    async fn open_at_enforces_preopen_perms_and_root() {
+        let storage = Arc::new(InMemoryStorage::new());
+        storage.mkdir("/data").await.unwrap();
+        storage.write("/data/f", b"x").await.unwrap();
+        storage.write("/outside", b"secret").await.unwrap();
+        let mut ctx = VfsCtx::new_empty(ArcStorage::new(storage));
+        ctx.preopen("/data", DirPerms::all(), FilePerms::READ);
+        let mut table = ResourceTable::new();
+        let mut state = VfsState {
+            ctx: &mut ctx,
+            table: &mut table,
+        };
+        let dirs = preopens::Host::get_directories(&mut state).unwrap();
+        let data = dirs[0].0.rep();
+        let mut open = async |path: &str, flags| {
+            state
+                .open_at(
+                    Resource::new_borrow(data),
+                    types::PathFlags::empty(),
+                    path.to_string(),
+                    types::OpenFlags::empty(),
+                    flags,
+                )
+                .await
+                .map(drop)
+                .map_err(|e| e.0)
+        };
+
+        let write = types::DescriptorFlags::WRITE;
+        let read = types::DescriptorFlags::READ;
+        assert!(matches!(
+            open("f", write).await,
+            Err(VfsError::AccessDenied(_))
+        ));
+        assert!(matches!(
+            open("../outside", read).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            open("/outside", read).await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+        open("f", read).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unlinked_files_stay_readable_until_closed() {
+        let storage = Arc::new(InMemoryStorage::new());
+        storage.mkdir("/data").await.unwrap();
+        storage.write("/data/f", b"hi").await.unwrap();
+        let mut ctx = VfsCtx::new_empty(ArcStorage::new(storage.clone()));
+        ctx.preopen("/data", DirPerms::all(), FilePerms::all());
+        let mut table = ResourceTable::new();
+        let mut state = VfsState {
+            ctx: &mut ctx,
+            table: &mut table,
+        };
+        let dirs = preopens::Host::get_directories(&mut state).unwrap();
+        let data = || Resource::new_borrow(dirs[0].0.rep());
+        let file = state
+            .open_at(
+                data(),
+                types::PathFlags::empty(),
+                "f".to_string(),
+                types::OpenFlags::empty(),
+                types::DescriptorFlags::READ,
+            )
+            .await
+            .unwrap();
+
+        state.unlink_file_at(data(), "f".to_string()).await.unwrap();
+        let (bytes, _) = state
+            .read(Resource::new_borrow(file.rep()), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hi");
+        HostDescriptor::drop(&mut state, file).await.unwrap();
+        assert!(!storage.exists("/data/f").await.unwrap());
     }
 }

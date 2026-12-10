@@ -116,7 +116,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install componentize-py
-        run: uv tool install --python 3.14 componentize-py
+        run: uv sync --locked --only-group dev
       - name: Generate component runtime
         run: >-
           cargo run
