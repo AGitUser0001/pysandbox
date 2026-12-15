@@ -14,7 +14,7 @@ async-trait = "0.1"
 bitflags = "2"
 bytes = "1"
 cap-primitives = "4"
-futures = ">=0.3, <0.3.34"
+futures = ">=0.3, <0.3.35"
 rand = "0.10"
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
