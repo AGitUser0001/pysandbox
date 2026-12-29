@@ -20,9 +20,9 @@ serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
-wasmtime = { version = "51", features = ["component-model", "component-model-async", "async"] }
-wasmtime-wasi = { version = "51", features = ["p3"] }
-wasmtime-wasi-io = "51"
+wasmtime = { version = "52", features = ["component-model", "component-model-async", "async"] }
+wasmtime-wasi = { version = "52", features = ["p3"] }
+wasmtime-wasi-io = "52"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
